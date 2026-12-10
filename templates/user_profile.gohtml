@@ -8,21 +8,14 @@
       </div>
       <div class="card-body">
         Email: {{.User.Email}}<br>
-        Password: {{.User.Password}}<br>
-
         {{if .User.Person}}
-        da inserire i dati della persona collegata all'account
-        {{else}}
-        <button type="button" class="btn btn-primary" data-toggle="modal" data-target="#personModal">Redeem a
-          person</button>
+        Linked person: <a href="/manage-person?uuid={{.User.Person}}">{{.User.Person}}</a>
         {{end}}
       </div>
       <div class="card-footer bg-transparent">
         <div class="row container-fluid">
           <div>
-            <button type="button" class="btn btn-primary" data-toggle="modal" data-target="#updateaccountModal">update
-              my account</button>
-            <button type="button" class="btn btn-danger" data-toggle="modal" data-target="#deleteAccountModal">Delete my
+            <button type="button" class="btn btn-danger" data-bs-toggle="modal" data-bs-target="#deleteAccountModal">Delete my
               account</button>
             <button class="btn btn-secondary" onclick="window.history.back()">Back</button>
           </div>
@@ -45,7 +38,9 @@
         <h4>Are you sure you want to delete {{.User.UserName}}?</h4>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">No</button>
-          <a class="btn btn-danger" href="/delete-user?uuid={{.User.Node.UUID}}" role="button">Yes</a>
+          <form action="/delete-user" method="POST">
+            <button type="submit" class="btn btn-danger">Yes</button>
+          </form>
         </div>
       </div>
 

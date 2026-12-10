@@ -1,232 +1,212 @@
+// Package db holds the Neo4j driver and every Cypher query leafnet runs.
+// User input always reaches Cypher as a query parameter, never through
+// string formatting.
 package db
 
 import (
+	"errors"
 	"fmt"
-	"log"
 
 	"github.com/alexanderi96/leafnet/config"
 	"github.com/alexanderi96/leafnet/types"
 	"github.com/neo4j/neo4j-go-driver/neo4j"
 )
 
-var driver neo4j.Driver
+// ErrNotFound is returned when the requested node does not exist.
+var ErrNotFound = errors.New("not found")
 
-func Init() {
-	if config.Config["neo4j_endpoint"] == "" || config.Config["neo4j_port"] == "" || config.Config["neo4j_schema"] == "" || config.Config["neo4j_username"] == "" || config.Config["neo4j_password"] == "" {
-		log.Fatal("Neo4j config is not set")
-	}
+var (
+	driver   neo4j.Driver
+	database string // empty means the server's default database
+)
 
-	// Connessione al database
-	neo4jUrl := "bolt://" + config.Config["neo4j_endpoint"] + ":" + config.Config["neo4j_port"] + "/" + config.Config["neo4j_schema"] + "/"
-	log.Println("Connecting to database: ", neo4jUrl)
+// schema lists the constraints the application relies on. Each statement is
+// idempotent, so it runs on every start.
+var schema = []string{
+	`CREATE CONSTRAINT person_uuid IF NOT EXISTS FOR (p:Person) REQUIRE p.uuid IS UNIQUE`,
+	`CREATE CONSTRAINT user_uuid IF NOT EXISTS FOR (u:User) REQUIRE u.uuid IS UNIQUE`,
+	`CREATE CONSTRAINT user_email IF NOT EXISTS FOR (u:User) REQUIRE u.email IS UNIQUE`,
+	`CREATE CONSTRAINT user_user_name IF NOT EXISTS FOR (u:User) REQUIRE u.user_name IS UNIQUE`,
+}
+
+// Init connects to Neo4j with the loaded configuration and creates the schema.
+func Init() error {
+	cfg := config.Config
+	target := fmt.Sprintf("bolt://%s:%s", cfg["neo4j_endpoint"], cfg["neo4j_port"])
+	database = cfg["neo4j_database"]
 
 	var err error
-	driver, err = neo4j.NewDriver(neo4jUrl, neo4j.BasicAuth(config.Config["neo4j_username"], config.Config["neo4j_password"], ""), func(c *neo4j.Config) { c.Encrypted = false })
+	// Plain Bolt: the database is expected on a private network (see docker-compose.yml).
+	driver, err = neo4j.NewDriver(target,
+		neo4j.BasicAuth(cfg["neo4j_username"], cfg["neo4j_password"], ""),
+		func(c *neo4j.Config) { c.Encrypted = false })
 	if err != nil {
-		log.Fatalf("Error creating driver: %v", err)
+		return fmt.Errorf("create neo4j driver: %w", err)
 	}
-	//defer driver.Close()
+	if err := driver.VerifyConnectivity(); err != nil {
+		return fmt.Errorf("connect to neo4j at %s: %w", target, err)
+	}
+	for _, q := range schema {
+		if err := write(q, nil); err != nil {
+			return fmt.Errorf("create schema: %w", err)
+		}
+	}
+	return nil
 }
 
-func newSession() neo4j.Session {
-	session, err := driver.Session(neo4j.AccessModeWrite)
-	if err != nil {
-		log.Fatalf("Error creating session: %v", err)
-	}
-	//defer session.Close()
-	return session
+// Ping checks that the database is reachable.
+func Ping() error {
+	return driver.VerifyConnectivity()
 }
 
-func DeleteRelation(from, relation, to string) (err error) {
-	session := newSession()
+// Close releases the driver's connections.
+func Close() error {
+	return driver.Close()
+}
+
+// write runs a statement that returns no rows and waits for it to finish,
+// so execution errors are not lost.
+func write(query string, params map[string]interface{}) error {
+	session, err := driver.NewSession(neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite, DatabaseName: database})
+	if err != nil {
+		return err
+	}
 	defer session.Close()
 
-	query := `
-		OPTIONAL MATCH (form:Person {uuid: $form})
-		OPTIONAL MATCH (to:Person {uuid: $to})
-		OPTIONAL MATCH (form)-[r:$relation]->(to)
-		DELETE r
-		`
-
-	params := map[string]interface{}{
-		"form":     from,
-		"relation": relation,
-		"to":       to,
-	}
-
-	_, err = session.Run(query, params)
+	res, err := session.Run(query, params)
 	if err != nil {
-		log.Println("Error running query: ", err)
+		return err
 	}
-
-	return
+	_, err = res.Consume()
+	return err
 }
 
-// ManagePerson crea un nuovo nodo Person su neo4j, o lo aggiorna se gia presente
-func ManagePerson(p *types.Person) error {
-	session := newSession()
+// read runs a query and calls fn for every returned record.
+func read(query string, params map[string]interface{}, fn func(neo4j.Record)) error {
+	session, err := driver.NewSession(neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead, DatabaseName: database})
+	if err != nil {
+		return err
+	}
 	defer session.Close()
+
+	res, err := session.Run(query, params)
+	if err != nil {
+		return err
+	}
+	for res.Next() {
+		fn(res.Record())
+	}
+	return res.Err()
+}
+
+// personColumns are the RETURN columns that recordToPerson expects, for a
+// Person bound to p.
+const personColumns = `p.uuid AS uuid, p.creation_date AS creation_date, p.last_update AS last_update,
+	p.owner AS owner, p.first_name AS first_name, p.last_name AS last_name,
+	p.birth_date AS birth_date, p.death_date AS death_date,
+	p.parent1 AS parent1, p.parent2 AS parent2, p.bio AS bio`
+
+// SavePerson creates the person, or updates it if the UUID already exists,
+// and replaces its incoming PARENT_OF edges with the ones to Parent1 and
+// Parent2. The owner is only set on creation. Parents that do not exist are
+// ignored, and so is a person listed as its own parent.
+func SavePerson(p *types.Person) error {
+	p.CreateUUID()
 
 	query := `
 		MERGE (p:Person {uuid: $uuid})
+		ON CREATE SET p.creation_date = timestamp(), p.owner = $owner
+		SET p.last_update = timestamp(),
+			p.first_name = $first_name, p.last_name = $last_name,
+			p.birth_date = $birth_date, p.death_date = $death_date,
+			p.parent1 = $parent1, p.parent2 = $parent2, p.bio = $bio
 		WITH p
-
-		OPTIONAL MATCH (p1:Person {uuid: p.parent1})
-		OPTIONAL MATCH (p2:Person {uuid: p.parent2})
-		OPTIONAL MATCH (p1)-[r1:PARENT_OF]->(p)
-		OPTIONAL MATCH (p2)-[r2:PARENT_OF]->(p)
-		DELETE r1, r2
-
-		SET p.last_update = timestamp(), p.first_name = $first_name, p.last_name = $last_name, p.birth_date = $birth_date, p.death_date = $death_date, p.parent1 = $parent1, p.parent2 = $parent2, p.bio = $bio, p.owner = $owner
+		OPTIONAL MATCH (:Person)-[old:PARENT_OF]->(p)
+		DELETE old
+		WITH DISTINCT p
+		OPTIONAL MATCH (p1:Person {uuid: $parent1}) WHERE p1 <> p
+		OPTIONAL MATCH (p2:Person {uuid: $parent2}) WHERE p2 <> p
+		FOREACH (x IN CASE WHEN p1 IS NULL THEN [] ELSE [p1] END | MERGE (x)-[:PARENT_OF]->(p))
+		FOREACH (x IN CASE WHEN p2 IS NULL THEN [] ELSE [p2] END | MERGE (x)-[:PARENT_OF]->(p))
 	`
-
-	if len(p.UUID) == 0 {
-		p.CreateUUID()
-		query += `, p.creation_date = timestamp(), p.owner = $owner`
-	}
-
-	query += `
-
-		FOREACH (g1 IN CASE WHEN $parent1 <> "" THEN [1] ELSE [] END |
-		  MERGE (p1:Person {uuid: $parent1})
-		  MERGE (p1)-[:PARENT_OF]->(p)
-		)
-
-		FOREACH (g2 IN CASE WHEN $parent2 <> "" THEN [1] ELSE [] END |
-		  MERGE (p2:Person {uuid: $parent2})
-		  MERGE (p2)-[:PARENT_OF]->(p)
-		)
-	`
-
-	params := map[string]interface{}{
-		"uuid":       p.Node.UUID,
-		"owner":      p.Node.Owner,
+	return write(query, map[string]interface{}{
+		"uuid":       p.UUID,
+		"owner":      p.Owner,
 		"first_name": p.FirstName,
 		"last_name":  p.LastName,
 		"birth_date": p.BirthDate,
 		"death_date": p.DeathDate,
-		"parent1":    "" + p.Parent1,
-		"parent2":    "" + p.Parent2,
+		"parent1":    p.Parent1,
+		"parent2":    p.Parent2,
 		"bio":        p.Bio,
-	}
-
-	// Esecuzione della query
-
-	if _, err := session.Run(query, params); err != nil {
-		return err
-	} else {
-		return nil
-	}
+	})
 }
 
-// GetPerson recupera una persona dal database
+// GetPerson returns the person with the given UUID, or ErrNotFound.
 func GetPerson(uuid string) (types.Person, error) {
-	session := newSession()
-	defer session.Close()
-
-	query := fmt.Sprintf(`MATCH (p:Person {uuid: '%s'}) RETURN p.uuid as uuid, p.creation_date as creation_date, p.last_update as last_update, p.owner as owner, p.first_name as first_name, p.last_name as last_name, p.birth_date as birth_date, p.death_date as death_date, p.parent1 as parent1, p.parent2 as parent2, p.bio as bio`, uuid)
-
-	if res, err := session.Run(query, nil); err != nil {
+	persons, err := readPersons(`MATCH (p:Person {uuid: $uuid}) RETURN `+personColumns,
+		map[string]interface{}{"uuid": uuid})
+	if err != nil {
 		return types.Person{}, err
-	} else if res.Next() {
-		return checkRecordAndGetPerson(res.Record()), nil
-	} else {
-		return types.Person{}, fmt.Errorf("person not found")
 	}
+	if len(persons) == 0 {
+		return types.Person{}, ErrNotFound
+	}
+	return persons[0], nil
 }
 
+// GetPersons returns every person in the database.
 func GetPersons() ([]types.Person, error) {
-	session := newSession()
-	defer session.Close()
-	query := `MATCH (p:Person) RETURN p.uuid as uuid, p.creation_date as creation_date, p.last_update as last_update, p.owner as owner, p.first_name as first_name, p.last_name as last_name, p.birth_date as birth_date, p.death_date as death_date, p.parent1 as parent1, p.parent2 as parent2, p.bio as bio`
-
-	if res, err := session.Run(query, nil); err != nil {
-		return nil, err
-	} else {
-		persons := []types.Person{}
-		for res.Next() {
-
-			persons = append(persons, checkRecordAndGetPerson(res.Record()))
-		}
-		return persons, nil
-	}
+	return readPersons(`MATCH (p:Person) RETURN `+personColumns, nil)
 }
 
+// DeletePerson removes the person and its relationships.
 func DeletePerson(uuid string) error {
-	session := newSession()
-	defer session.Close()
-	query := fmt.Sprintf(`MATCH (p:Person{uuid: '%s'}) DETACH DELETE p`, uuid)
-
-	if _, err := session.Run(query, nil); err != nil {
-		return err
-	} else {
-		return nil
-	}
+	return write(`MATCH (p:Person {uuid: $uuid}) DETACH DELETE p`, map[string]interface{}{"uuid": uuid})
 }
 
+// FetchAncestors returns the person together with all of its ancestors.
 func FetchAncestors(uuid string) ([]types.Person, error) {
-	session := newSession()
-	defer session.Close()
-	query := fmt.Sprintf(`MATCH path = (:Person {uuid: '%s'})<-[:PARENT_OF*1..]-(ancestor:Person) WITH path, ancestor UNWIND nodes(path) as p RETURN DISTINCT p.uuid as uuid, p.creation_date as creation_date, p.last_update as last_update, p.owner as owner, p.first_name as first_name, p.last_name as last_name, p.birth_date as birth_date, p.death_date as death_date, p.parent1 as parent1, p.parent2 as parent2, p.bio as bio`, uuid)
+	return readPersons(`MATCH (:Person {uuid: $uuid})<-[:PARENT_OF*0..]-(p:Person) RETURN DISTINCT `+personColumns,
+		map[string]interface{}{"uuid": uuid})
+}
 
-	if res, err := session.Run(query, nil); err != nil {
-		return nil, err
-	} else {
-		persons := []types.Person{}
-		for res.Next() {
-			persons = append(persons, checkRecordAndGetPerson(res.Record()))
-		}
-		return persons, nil
+func readPersons(query string, params map[string]interface{}) ([]types.Person, error) {
+	persons := []types.Person{}
+	err := read(query, params, func(r neo4j.Record) {
+		persons = append(persons, recordToPerson(r))
+	})
+	return persons, err
+}
+
+func recordToPerson(r neo4j.Record) types.Person {
+	return types.Person{
+		Node: types.Node{
+			UUID:         str(r, "uuid"),
+			CreationDate: i64(r, "creation_date"),
+			LastUpdate:   i64(r, "last_update"),
+			Owner:        str(r, "owner"),
+		},
+		FirstName: str(r, "first_name"),
+		LastName:  str(r, "last_name"),
+		BirthDate: i64(r, "birth_date"),
+		DeathDate: i64(r, "death_date"),
+		Parent1:   str(r, "parent1"),
+		Parent2:   str(r, "parent2"),
+		Bio:       str(r, "bio"),
 	}
 }
 
-func checkRecordAndGetPerson(record neo4j.Record) types.Person {
+// str returns the string column key, or "" if it is missing, null or not a string.
+func str(r neo4j.Record, key string) string {
+	v, _ := r.Get(key)
+	s, _ := v.(string)
+	return s
+}
 
-	person := types.Person{}
-
-	if uuid, ok := record.Get("uuid"); ok && uuid != nil {
-		person.Node.UUID = uuid.(string)
-	}
-
-	if creationDate, ok := record.Get("creation_date"); ok && creationDate != nil {
-		person.Node.CreationDate = creationDate.(int64)
-	}
-
-	if lastUpdate, ok := record.Get("last_update"); ok && lastUpdate != nil {
-		person.Node.LastUpdate = lastUpdate.(int64)
-	}
-
-	if owner, ok := record.Get("owner"); ok && owner != nil {
-		person.Node.Owner = owner.(string)
-	}
-
-	if firstName, ok := record.Get("first_name"); ok && firstName != nil {
-		person.FirstName = firstName.(string)
-	}
-
-	if lastName, ok := record.Get("last_name"); ok && lastName != nil {
-		person.LastName = lastName.(string)
-	}
-
-	if birthDate, ok := record.Get("birth_date"); ok && birthDate != nil {
-		person.BirthDate = birthDate.(int64)
-	}
-
-	if deathDate, ok := record.Get("death_date"); ok && deathDate != nil {
-		person.DeathDate = deathDate.(int64)
-	}
-
-	if parent1, ok := record.Get("parent1"); ok && parent1 != nil {
-		person.Parent1 = parent1.(string)
-	}
-
-	if parent2, ok := record.Get("parent2"); ok && parent2 != nil {
-		person.Parent2 = parent2.(string)
-	}
-
-	if bio, ok := record.Get("bio"); ok && bio != nil {
-		person.Bio = bio.(string)
-	}
-
-	return person
+// i64 returns the integer column key, or 0 if it is missing, null or not an integer.
+func i64(r neo4j.Record, key string) int64 {
+	v, _ := r.Get(key)
+	n, _ := v.(int64)
+	return n
 }

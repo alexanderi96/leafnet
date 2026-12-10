@@ -4,7 +4,7 @@
     if (!tstamp) {
       return "";
     }
-    // rendo la data appetibile per il campo
+    // format as YYYY-MM-DD, the value format of <input type="date">
     let timestamp = tstamp * 1000;
     let date = new Date(timestamp);
     let formattedDate = date.toISOString().substr(0, 10);
@@ -15,7 +15,7 @@
     if (!tstamp) {
       return "";
     }
-    // rendo la data appetibile per il campo
+    // format as YYYY-MM-DD, the value format of <input type="date">
     let date = new Date(tstamp);
     let formattedDate = date.toISOString().substr(0, 10);
     return formattedDate;

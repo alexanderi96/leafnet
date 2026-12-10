@@ -1,0 +1,9 @@
+# Copy to ~/.config/leafnet/config.toml or pass it with -config.
+# Every key can be overridden by an environment variable: LEAFNET_NEO4J_PORT, LEAFNET_PORT, ...
+neo4j_endpoint = "localhost"
+neo4j_port = "7687"
+neo4j_username = "neo4j"
+neo4j_password = "change-me"
+# neo4j_database = "neo4j"   # optional, defaults to the server's default database
+leafnet_port = "8080"
+# cookie_secure = "false"    # optional, allows the session cookie over plain HTTP (local development only)

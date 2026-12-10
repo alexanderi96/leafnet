@@ -13,7 +13,6 @@
 			<div class="card-body">
 				<form id="addpersonform" method="POST" action="/manage-person">
 					<input type="hidden" id="uuid" name="uuid" value="{{.Person.Node.UUID}}" class="form-control">
-					<input type="hidden" id="owner" name="owner" value="{{.Person.Node.Owner}}" class="form-control">
 					<div class="row g-2">
 						<div class="col-md">
 							<label class="form-label" for="first_name">First Name</label>
@@ -144,7 +143,10 @@
 				<h4>Are you sure you want to delete {{.Person.FirstName}} {{.Person.LastName}}?</h4>
 				<div class="modal-footer">
 					<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">No</button>
-					<a class="btn btn-danger" href="/delete?uuid={{.Person.Node.UUID}}" role="button">Yes</a>
+					<form action="/delete" method="POST">
+						<input type="hidden" name="uuid" value="{{.Person.Node.UUID}}">
+						<button type="submit" class="btn btn-danger">Yes</button>
+					</form>
 				</div>
 			</div>
 

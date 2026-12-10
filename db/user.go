@@ -1,154 +1,91 @@
 package db
 
 import (
-	"fmt"
+	"errors"
 
 	"github.com/alexanderi96/leafnet/types"
 	"github.com/neo4j/neo4j-go-driver/neo4j"
 )
 
-// ValidUser will check if the user exists in db and if exists if the username password
-// combination is valid
-func ValidUser(email, password string) (bool, error) {
-	session := newSession()
-	defer session.Close()
+// userColumns are the RETURN columns that recordToUser expects, for a User
+// bound to u. The password hash is not among them.
+const userColumns = `u.uuid AS uuid, u.creation_date AS creation_date, u.last_update AS last_update,
+	u.user_name AS user_name, u.email AS email, u.person AS person`
 
-	query := fmt.Sprintf(`MATCH (u:User {email: '%s'}) RETURN u.password`, email)
-
-	if res, err := session.Run(query, nil); err != nil {
-		return false, err
-	} else if res.Next() {
-		record := res.Record()
-		pwd := record.GetByIndex(0)
-		if pwd != nil && pwd.(string) == password {
-			return true, nil
-		}
-	}
-	return false, nil
+// GetUserPasswordHash returns the bcrypt hash stored for the email, or ""
+// if no such user exists.
+func GetUserPasswordHash(email string) (string, error) {
+	var hash string
+	err := read(`MATCH (u:User {email: $email}) RETURN u.password AS password`,
+		map[string]interface{}{"email": email},
+		func(r neo4j.Record) { hash = str(r, "password") })
+	return hash, err
 }
 
-func GetUserPasswdHash(email string) (string, error) {
-	session := newSession()
-	defer session.Close()
-
-	query := fmt.Sprintf(`MATCH (u:User {email: '%s'}) RETURN u.password`, email)
-
-	if res, err := session.Run(query, nil); err != nil {
-		return "", err
-	} else if res.Next() {
-		record := res.Record()
-		if pwd, ok := record.GetByIndex(0).(string); ok {
-			return pwd, nil
-		}
-	}
-	return "", nil
+// GetUserByEmail returns the user with the given email, or ErrNotFound.
+func GetUserByEmail(email string) (types.User, error) {
+	return getUser(`MATCH (u:User {email: $value}) RETURN `+userColumns, email)
 }
 
-func GetUserInfoByEmail(email string) (types.User, error) {
-	session := newSession()
-	defer session.Close()
+// GetUserByUserName returns the user with the given user name, or ErrNotFound.
+func GetUserByUserName(userName string) (types.User, error) {
+	return getUser(`MATCH (u:User {user_name: $value}) RETURN `+userColumns, userName)
+}
 
-	query := fmt.Sprintf(`MATCH (u:User {email: '%s'}) RETURN u.uuid as uuid, u.creation_date as creation_date, u.last_update as last_update, u.user_name as user_name, u.email as email, u.password as password, u.person as person`, email)
-
-	if res, err := session.Run(query, nil); err != nil {
+func getUser(query, value string) (types.User, error) {
+	var user types.User
+	err := read(query, map[string]interface{}{"value": value},
+		func(r neo4j.Record) { user = recordToUser(r) })
+	if err != nil {
 		return types.User{}, err
-	} else if res.Next() {
-		return checkRecordAndGetUser(res.Record()), nil
 	}
-
-	return types.User{}, nil
+	if user.UUID == "" {
+		return types.User{}, ErrNotFound
+	}
+	return user, nil
 }
 
-func GetUserInfoByUserName(user_name string) (types.User, error) {
-	session := newSession()
-	defer session.Close()
+// ErrUserExists is returned by CreateUser when the email or user name is taken.
+var ErrUserExists = errors.New("user already exists")
 
-	query := fmt.Sprintf(`MATCH (u:User {user_name: '%s'}) RETURN u.uuid as uuid, u.creation_date as creation_date, u.last_update as last_update, u.user_name as user_name, u.email as email, u.password as password, u.person as person`, user_name)
-
-	if res, err := session.Run(query, nil); err != nil {
-		return types.User{}, err
-	} else if res.Next() {
-		return checkRecordAndGetUser(res.Record()), nil
+// CreateUser stores a new user with the given bcrypt password hash. The
+// unique constraints on email and user name reject duplicates, also under
+// concurrent sign-ups.
+func CreateUser(u *types.User, passwordHash string) error {
+	u.CreateUUID()
+	err := write(`
+		CREATE (u:User {uuid: $uuid, user_name: $user_name, email: $email, password: $password,
+			person: $person, creation_date: timestamp(), last_update: timestamp()})`,
+		map[string]interface{}{
+			"uuid":      u.UUID,
+			"user_name": u.UserName,
+			"email":     u.Email,
+			"password":  passwordHash,
+			"person":    u.Person,
+		})
+	// The query text is fixed, so the only client error it can raise is a
+	// constraint violation.
+	if neo4j.IsClientError(err) {
+		return ErrUserExists
 	}
-
-	return types.User{}, nil
+	return err
 }
 
-func DeleteSelectedUser(email string, password string) error {
-	session := newSession()
-	defer session.Close()
-
-	query := fmt.Sprintf(`MATCH (u:User {email: '%s', password: '%s'}) DETACH DELETE n`, email, password)
-
-	if _, err := session.Run(query, nil); err != nil {
-		return err
-	} else {
-		return nil
-	}
+// DeleteUser removes the user with the given email. The people the user
+// created are kept.
+func DeleteUser(email string) error {
+	return write(`MATCH (u:User {email: $email}) DETACH DELETE u`, map[string]interface{}{"email": email})
 }
 
-// NewPerson crea un nuovo nodo User su neo4j, o lo aggiorna se gia presente
-func NewUser(u *types.User) error {
-	session := newSession()
-	defer session.Close()
-
-	if len(u.Node.UUID) == 0 {
-		u.Node.CreateUUID()
+func recordToUser(r neo4j.Record) types.User {
+	return types.User{
+		Node: types.Node{
+			UUID:         str(r, "uuid"),
+			CreationDate: i64(r, "creation_date"),
+			LastUpdate:   i64(r, "last_update"),
+		},
+		UserName: str(r, "user_name"),
+		Email:    str(r, "email"),
+		Person:   str(r, "person"),
 	}
-
-	query := `
-		MERGE (u:User {uuid: $uuid})
-		ON CREATE SET u.user_name = $user_name, u.email = $email, u.password = $password, u.person = $person, u.creation_date = timestamp(), u.last_update = timestamp()
-		ON MATCH SET u.user_name = $user_name, u.email = $email, u.password = $password, u.person = $person, u.last_update = timestamp()
-	`
-
-	params := map[string]interface{}{
-		"uuid":      u.Node.UUID,
-		"user_name": u.UserName,
-		"email":     u.Email,
-		"password":  u.Password,
-		"person":    "" + u.Person,
-	}
-
-	// Esecuzione della query
-
-	if _, err := session.Run(query, params); err != nil {
-		return err
-	} else {
-		return nil
-	}
-}
-
-func checkRecordAndGetUser(record neo4j.Record) types.User {
-
-	user := types.User{}
-
-	if uuid, ok := record.Get("uuid"); ok && uuid != nil {
-		user.Node.UUID = uuid.(string)
-	}
-
-	if creationDate, ok := record.Get("creation_date"); ok && creationDate != nil {
-		user.Node.CreationDate = creationDate.(int64)
-	}
-
-	if lastUpdate, ok := record.Get("last_update"); ok && lastUpdate != nil {
-		user.Node.LastUpdate = lastUpdate.(int64)
-	}
-
-	if user_name, ok := record.Get("user_name"); ok && user_name != nil {
-		user.UserName = user_name.(string)
-	}
-
-	if email, ok := record.Get("email"); ok && email != nil {
-		user.Email = email.(string)
-	}
-
-	if password, ok := record.Get("password"); ok && password != nil {
-		user.Password = password.(string)
-	}
-
-	if person, ok := record.Get("person"); ok && person != nil {
-		user.Person = person.(string)
-	}
-	return user
 }
