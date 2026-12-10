@@ -1,0 +1,35 @@
+# Local demo: LEAFNET_SESSION_KEY=$(openssl rand -hex 32) docker compose up --build
+# then open http://localhost:8080
+services:
+  neo4j:
+    # neo4j-go-driver v1.8 speaks Bolt 3/4.0, which Neo4j 5 no longer accepts.
+    image: neo4j:4.4
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-leafnet-dev}
+    volumes:
+      - neo4j-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#neo4j/}\" 'RETURN 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  leafnet:
+    build: .
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      LEAFNET_SESSION_KEY: "${LEAFNET_SESSION_KEY:?generate one with openssl rand -hex 32}"
+      LEAFNET_NEO4J_ENDPOINT: neo4j
+      LEAFNET_NEO4J_PORT: "7687"
+      LEAFNET_NEO4J_USERNAME: neo4j
+      LEAFNET_NEO4J_PASSWORD: ${NEO4J_PASSWORD:-leafnet-dev}
+      LEAFNET_PORT: "8080"
+      # The demo is served over plain HTTP; never disable this behind a public endpoint.
+      LEAFNET_COOKIE_SECURE: "false"
+
+volumes:
+  neo4j-data:
