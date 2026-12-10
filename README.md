@@ -1,87 +1,110 @@
 # leafnet
 
-Web application for building and exploring genealogy trees, written in Go. People and their parent relationships are stored as a graph in Neo4j and rendered as an interactive 3D force-directed graph in the browser.
+[![CI](https://github.com/alexanderi96/leafnet/actions/workflows/ci.yml/badge.svg)](https://github.com/alexanderi96/leafnet/actions/workflows/ci.yml)
+
+A small Go web application for building and exploring family trees. People and their parent relationships live in Neo4j as a graph, and the browser renders them as an interactive 3D force-directed graph.
+
+It is deliberately small: standard library HTTP server and templates, five direct dependencies, one static binary.
 
 ## Features
 
-- User registration and authentication (bcrypt-hashed passwords, cookie sessions)
+- Sign-up and login with bcrypt-hashed passwords and signed session cookies
 - Add, edit and delete people, each with up to two parents
-- Interactive 3D family graph with DAG orientation modes (top-down, bottom-up, radial, free)
-- Sortable/searchable people table
-- Upcoming and past anniversaries on the home page
+- Interactive 3D family graph with switchable DAG layouts (top-down, bottom-up, radial, free); any person's ancestors can be shown on their own
+- Sortable, searchable people table and upcoming anniversaries on the home page
+- People can be edited and deleted only by the user who created them
+
+## Quick start
+
+Needs Docker with the Compose plugin.
+
+```bash
+LEAFNET_SESSION_KEY=$(openssl rand -hex 32) docker compose up --build
+```
+
+Then open <http://localhost:8080> and sign up. Compose starts Neo4j 4.4 and the app; the database is not exposed outside the Compose network.
+
+## Running without Docker
+
+With Go 1.25+ and a reachable Neo4j 4.4:
+
+```bash
+cp config.example.toml ~/.config/leafnet/config.toml   # then edit it
+export LEAFNET_SESSION_KEY=$(openssl rand -hex 32)
+go run .
+```
+
+## Configuration
+
+Settings come from an optional TOML file (`-config path`, default `~/.config/leafnet/config.toml` if it exists) and from environment variables, which take precedence. See [`config.example.toml`](config.example.toml).
+
+| TOML key | Environment variable | Required | Notes |
+|---|---|---|---|
+| `neo4j_endpoint` | `LEAFNET_NEO4J_ENDPOINT` | yes | Neo4j host |
+| `neo4j_port` | `LEAFNET_NEO4J_PORT` | yes | Bolt port, usually `7687` |
+| `neo4j_username` | `LEAFNET_NEO4J_USERNAME` | yes | |
+| `neo4j_password` | `LEAFNET_NEO4J_PASSWORD` | yes | |
+| `neo4j_database` | `LEAFNET_NEO4J_DATABASE` | no | defaults to the server's default database |
+| `leafnet_port` | `LEAFNET_PORT` | yes | HTTP listen port |
+| `cookie_secure` | `LEAFNET_COOKIE_SECURE` | no | `false` allows the session cookie over plain HTTP; local development only |
+| — | `LEAFNET_SESSION_KEY` | yes | at least 32 bytes; environment only, so it never appears in `ps` |
 
 ## How it works
-
-### Data model
-
-Everything is a graph node. `Person` and `User` embed a common `Node` (UUID, creation/update timestamps, owner). Parenthood is a `PARENT_OF` relationship written on save: a person carries `parent1`/`parent2` UUIDs, and the write query `MERGE`s both the node and its edges in one shot, so the graph stays consistent without a separate relationship-management step.
-
-Neo4j is a natural fit here — a family tree is a DAG, and traversals like "all descendants of X" are the database's native operation rather than a pile of recursive joins.
-
-### Rendering
-
-Server-side rendered `html/template` pages, embedded into the binary with `go:embed` — the compiled binary carries its own templates, no asset directory to deploy.
-
-The graph page feeds nodes and edges to [3d-force-graph](https://github.com/vasturiano/3d-force-graph) (Three.js). Layout is force-directed, with `dagMode` switchable at runtime so the same tree can be read as a hierarchy or as a free-floating network.
 
 ### Structure
 
 ```
-main.go      routes and startup
-config/      TOML config loading
-db/          Neo4j driver, Cypher queries
-sessions/    gorilla/sessions cookie store
-types/       Node, Person, User, template Context
-views/       HTTP handlers, template rendering
-templates/   gohtml pages + layouts (embedded)
+main.go          startup, HTTP server with timeouts, graceful shutdown
+config/          TOML + environment configuration
+db/              Neo4j driver and every Cypher query
+sessions/        signed cookie sessions (gorilla/sessions)
+views/           routes, handlers, template rendering
+templates/       embedded HTML pages and layouts
+types/           Person, User and the template context
+internal/dbtest/ wiring for the Neo4j integration tests
 ```
 
-Handlers behind `views.RequiresLogin` are the whole authorization model.
+### Request flow
 
-## Stack
+`views.Routes` registers method-specific routes (`GET /graph`, `POST /delete`, …) on a standard `http.ServeMux`, wrapped in `http.CrossOriginProtection`. Pages that need a user go through `requiresLogin`, which reads the session, loads the user and builds a fresh template context for that request only, then calls the handler with it. Templates render into a buffer first, so a template error turns into a clean 500 instead of a half-written page.
 
-| Component | Tech |
-|---|---|
-| Language | Go 1.25 |
-| HTTP | stdlib `net/http` |
-| Templates | stdlib `html/template` + `go:embed` |
-| Database | Neo4j (`neo4j-go-driver` v1.8) |
-| Sessions | `gorilla/sessions` |
-| Password hashing | `golang.org/x/crypto/bcrypt` |
-| Config | `pelletier/go-toml` |
-| Graph rendering | [3d-force-graph](https://github.com/vasturiano/3d-force-graph) + Three.js |
-| UI | Bootstrap 5, DataTables, Select2 (via CDN) |
+### Data model
 
-## Configuration
+`Person` and `User` are Neo4j nodes sharing a UUID, timestamps and (for people) the owner's user name. Parenthood is a `PARENT_OF` relationship. Saving a person is a single Cypher statement that upserts the node and replaces its incoming `PARENT_OF` edges; the owner is set only when the node is created. Uniqueness of user emails, user names and UUIDs is enforced by database constraints created at startup, so concurrent sign-ups cannot create duplicates.
 
-TOML file, by default at `~/.config/leafnet/config.toml`:
+A family tree is a DAG, and "all ancestors of X" is a single variable-length match (`<-[:PARENT_OF*0..]-`), which is why the data lives in a graph database.
 
-```toml
-neo4j_endpoint = "neo4j-db-endpoint"
-neo4j_port = "neo4j-db-port"
-neo4j_schema = "neo4j-db-schema"
-neo4j_username = "neo4j-db-username"
-neo4j_password = "neo4j-db-password"
-leafnet_port = "leafnet-port"
-```
+### Security
 
-## Running
+- **Injection**: user input reaches Cypher only as query parameters. A test feeds injection payloads, including one that would bypass the login, to every query that takes input.
+- **CSRF**: every state-changing route is POST-only, and cross-origin POSTs are rejected via `Sec-Fetch-Site`/`Origin` checks (`http.CrossOriginProtection`). Session cookies are `SameSite=Lax`.
+- **Sessions**: cookies are signed, `HttpOnly`, `Secure` by default and expire after one hour, which the signature check also enforces. Logout deletes the cookie.
+- **Authorization**: edits and deletes are checked against the person's owner on the server; the read-only form in the UI is only a convenience.
+- **Passwords**: bcrypt; the hash is never loaded into the template context.
 
-Needs a reachable Neo4j instance.
+## Testing
 
 ```bash
-go build
-./leafnet -s my-session-key -c config/file/path
+go test ./...                       # unit tests; integration tests skip without a database
+
+docker run -d --rm -p 7687:7687 -e NEO4J_AUTH=neo4j/leafnet-test neo4j:4.4
+LEAFNET_NEO4J_ENDPOINT=localhost LEAFNET_NEO4J_PORT=7687 \
+LEAFNET_NEO4J_USERNAME=neo4j LEAFNET_NEO4J_PASSWORD=leafnet-test \
+go test -race ./...                 # unit + integration tests against Neo4j
 ```
 
-`-s` can be replaced by the `LSESSION_KEY` environment variable. `-c` defaults to `~/.config/leafnet/config.toml`. The app then listens on `leafnet_port`.
+The integration tests drive the real HTTP handlers through `httptest` with one cookie jar per user: sign-up, login, ownership checks, account deletion, and a concurrent check that two logged-in users never see each other's data. They create uniquely named data and delete it afterwards.
+
+CI (GitHub Actions) runs gofmt, `go vet`, staticcheck, govulncheck and the full test suite with the race detector against a Neo4j service container, and builds the Docker image.
 
 ## Known limitations
 
-- Several Cypher queries are built with `fmt.Sprintf` on user-controlled values instead of parameters — injectable. Don't expose this to the internet as is.
-- `CSRFToken` exists in the template context but isn't enforced.
-- Ownership is recorded on nodes but not checked on read: any logged-in user sees every person in the database.
+- **Neo4j driver**: the app uses `neo4j-go-driver` v1.8, which speaks Bolt 3/4.0: it cannot talk to Neo4j 5.x, and the schema constraints need 4.4, so Neo4j 4.4 is the only supported version. Moving to the v5 driver (new module path, context-aware API) is the next step.
+- **Shared tree**: every logged-in user can view every person; ownership only restricts changes.
+- **Scale**: each page loads all people (for select boxes and the events table). Fine for family-sized trees, not for very large ones.
+- **Transport**: Bolt runs unencrypted, which assumes the database sits on a private network as in the Compose setup. The app itself expects TLS to be terminated by a reverse proxy.
+- No rate limiting on login.
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE).
+GPL-3.0, see [LICENSE](LICENSE).
