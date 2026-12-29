@@ -46,8 +46,9 @@
       function formatDate(event, date, url) {
         var eventFullDate = new Date(date * 1000);
         var today = new Date();
-        var yearsPassed = today.getFullYear() - eventFullDate.getFullYear();
-        var eventDate = new Date(today.getFullYear(), eventFullDate.getMonth(), eventFullDate.getDate());
+        // Birth and death dates are stored at UTC midnight. Keep today's date local.
+        var yearsPassed = today.getFullYear() - eventFullDate.getUTCFullYear();
+        var eventDate = new Date(today.getFullYear(), eventFullDate.getUTCMonth(), eventFullDate.getUTCDate());
         var tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
         var diffDays = Math.ceil((eventDate - today) / (1000 * 60 * 60 * 24));
 
